@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	mrand "math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -135,9 +136,9 @@ func TestRunStreamsLargePayload(t *testing.T) {
 		w.Write(body)
 	}))
 	defer srv.Close()
-	oldMirror := mirror
-	mirror = srv.URL
-	defer func() { mirror = oldMirror }()
+	oldMirrors := mirrors
+	mirrors = []string{srv.URL}
+	defer func() { mirrors = oldMirrors }()
 
 	outDir := t.TempDir()
 	params, _ := json.Marshal(map[string]string{
@@ -179,4 +180,95 @@ func TestRunStreamsLargePayload(t *testing.T) {
 	if len(ents) != 1 || ents[0].Name() != "usr" {
 		t.Fatalf("output dir polluted: %v", ents)
 	}
+}
+
+// TestRunAsksTheNextMirror has a first mirror that does not give the pinned
+// .apk, each time for another reason, and a second that has it.
+func TestRunAsksTheNextMirror(t *testing.T) {
+	apk := buildAPK(t, []tar.Header{{Name: "usr/bin/tool", Typeflag: tar.TypeReg, Mode: 0o755}})
+	const path = "/v3.22/main/x86_64/tool-1.0-r0.apk"
+	has := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		w.Write(apk)
+	}
+	for name, first := range map[string]http.HandlerFunc{
+		"dropped the package": http.NotFound,
+		"is down":             func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) },
+		"has another file":    func(w http.ResponseWriter, r *http.Request) { w.Write(bytes.Repeat([]byte("y"), 2*len(apk))) },
+		"breaks off the answer": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			w.Write([]byte("y"))
+		},
+	} {
+		for _, byParams := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, mirrors in params %v", name, byParams), func(t *testing.T) {
+				code, out := runWith(t, apk, byParams, first, has)
+				if code != exitOK {
+					t.Fatalf("run = %d, want %d", code, exitOK)
+				}
+				if got, err := os.ReadFile(filepath.Join(out, "usr/bin/tool")); err != nil || string(got) != "x" {
+					t.Fatalf("tool = %q, %v", got, err)
+				}
+				if ents, _ := os.ReadDir(out); len(ents) != 1 {
+					t.Fatalf("output dir polluted: %v", ents)
+				}
+			})
+		}
+	}
+}
+
+// TestRunSaysWhetherARetryCanHelp: no mirror gives the .apk. A retry can help
+// when one of them may only be down.
+func TestRunSaysWhetherARetryCanHelp(t *testing.T) {
+	apk := buildAPK(t, []tar.Header{{Name: "usr/bin/tool", Typeflag: tar.TypeReg, Mode: 0o755}})
+	down := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusBadGateway) }
+	other := func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("other")) }
+	for _, c := range []struct {
+		name          string
+		first, second http.HandlerFunc
+		want          int
+	}{
+		{"both dropped it", http.NotFound, http.NotFound, exitHard},
+		{"the second has another file", http.NotFound, other, exitHard},
+		{"the first is down", down, http.NotFound, exitRetryable},
+		{"the second is down", http.NotFound, down, exitRetryable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if code, _ := runWith(t, apk, false, c.first, c.second); code != c.want {
+				t.Fatalf("run = %d, want %d", code, c.want)
+			}
+		})
+	}
+}
+
+// runWith fetches tool 1.0-r0, pinned to apk's sha256, from two mirrors, named
+// in the params or the fetcher's own, and returns the exit code and the output
+// directory.
+func runWith(t *testing.T, apk []byte, byParams bool, first, second http.HandlerFunc) (int, string) {
+	t.Helper()
+	var urls []string
+	for _, h := range []http.HandlerFunc{first, second} {
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		urls = append(urls, srv.URL)
+	}
+	sum := sha256.Sum256(apk)
+	p := params{Branch: "v3.22", Repo: "main", Arch: "x86_64", Name: "tool", Version: "1.0-r0", Sha256: hex.EncodeToString(sum[:])}
+	if byParams {
+		p.Mirrors = urls
+	} else {
+		old := mirrors
+		mirrors = urls
+		t.Cleanup(func() { mirrors = old })
+	}
+	js, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	env := map[string]string{"JOBS_OUTPUT_DIR": out, "JOBS_FETCH_PARAMS": string(js)}
+	return run(func(k string) string { return env[k] }, os.Stderr), out
 }

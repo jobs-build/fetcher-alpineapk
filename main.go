@@ -1,5 +1,5 @@
 // Command fetch is the JOBS Alpine-apk fetcher: it downloads one Alpine Linux
-// package (.apk) from the Alpine CDN, verifies its sha256, and extracts the
+// package (.apk) from an Alpine mirror, verifies its sha256, and extracts the
 // package's file tree into JOBS_OUTPUT_DIR. An .apk is several concatenated
 // gzip-tar segments (signature, control, data); only the data files are
 // extracted — the control members (root-level dotfiles like .PKGINFO/.SIGN.*)
@@ -41,11 +41,21 @@ type params struct {
 	Name    string `json:"name"`    // package name, e.g. "ruby-dev"
 	Version string `json:"version"` // full version incl. release, e.g. "3.4.4-r0"
 	Sha256  string `json:"sha256"`  // hex digest of the .apk
+
+	// Mirrors are asked in turn, each the URL above the branches; the
+	// fetcher's own when there are none.
+	Mirrors []string `json:"mirrors,omitempty"`
 }
 
-// mirror is the Alpine CDN base URL; a var so tests can point it at a local
-// server.
-var mirror = "https://dl-cdn.alpinelinux.org/alpine"
+// mirrors are asked in turn until one has the .apk with the wanted sha256.
+// Alpine's CDN keeps only the version of a package that is in the index, so a
+// pin answers 404 there once the index has moved on. The second is an official
+// Alpine mirror that still has such files. It does not promise to keep them.
+// A var so tests can point it at local servers.
+var mirrors = []string{
+	"https://dl-cdn.alpinelinux.org/alpine",
+	"https://alpinemirror.truescape.fi",
+}
 
 func main() { os.Exit(run(os.Getenv, os.Stderr)) }
 
@@ -65,7 +75,6 @@ func run(getenv func(string) string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "params: branch, repo, arch, name, version and sha256 are required")
 		return exitHard
 	}
-	url := fmt.Sprintf("%s/%s/%s/%s/%s-%s.apk", mirror, p.Branch, p.Repo, p.Arch, p.Name, p.Version)
 	// Stream the download to a temp file (hashing inline) instead of buffering
 	// it in memory — big apks (gcc, libstdc++) shouldn't balloon the import's
 	// RSS, and the import may run under a cgroup memory cap. outDir is the one
@@ -78,16 +87,25 @@ func run(getenv func(string) string, stderr io.Writer) int {
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	got, retryable, err := download(url, tmp)
-	if err != nil {
+	from := p.Mirrors
+	if len(from) == 0 {
+		from = mirrors
+	}
+	path := fmt.Sprintf("%s/%s/%s/%s-%s.apk", p.Branch, p.Repo, p.Arch, p.Name, p.Version)
+	found, retryable := false, false
+	for _, m := range from {
+		again, err := downloadVerified(strings.TrimSuffix(m, "/")+"/"+path, p.Sha256, tmp)
+		if err == nil {
+			found = true
+			break
+		}
 		fmt.Fprintln(stderr, err)
+		retryable = retryable || again
+	}
+	if !found {
 		if retryable {
 			return exitRetryable
 		}
-		return exitHard
-	}
-	if got != p.Sha256 {
-		fmt.Fprintf(stderr, "sha256 mismatch for %s: got %s want %s\n", url, got, p.Sha256)
 		return exitHard
 	}
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
@@ -99,6 +117,26 @@ func run(getenv func(string) string, stderr io.Writer) int {
 		return exitHard
 	}
 	return exitOK
+}
+
+// downloadVerified replaces f's content with the .apk at url, and fails when
+// its sha256 is not want. The bool reports whether the failure is retryable.
+func downloadVerified(url, want string, f *os.File) (bool, error) {
+	// What another mirror sent before it failed is dropped.
+	if err := f.Truncate(0); err != nil {
+		return false, fmt.Errorf("truncate: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, fmt.Errorf("seek: %w", err)
+	}
+	got, retryable, err := download(url, f)
+	if err != nil {
+		return retryable, err
+	}
+	if got != want {
+		return false, fmt.Errorf("sha256 mismatch for %s: got %s want %s", url, got, want)
+	}
+	return false, nil
 }
 
 // download streams the .apk into w, returning the hex sha256 of the bytes. The
